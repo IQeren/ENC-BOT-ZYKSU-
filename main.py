@@ -1,6 +1,6 @@
 import asyncio, logging, os, io
 from datetime import datetime
-from aiogram import Bot, Dispatcher, F, Router
+from aiogram import Bot, Dispatcher, F
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, BufferedInputFile
 from aiogram.filters import Command
 from aiogram.client.default import DefaultBotProperties
@@ -19,9 +19,10 @@ verify_bot = Bot(token=config.VERIFY_BOT_TOKEN, default=DefaultBotProperties(par
 dp_main = Dispatcher()
 dp_admin = Dispatcher()
 
-# ---------- KEYBOARDS ----------
+user_data = {}
+
 def main_menu_kb():
-    kb = InlineKeyboardMarkup(inline_keyboard=[
+    return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🔐 ENCODE", callback_data="encode"),
          InlineKeyboardButton(text="📊 STATUS", callback_data="status")],
         [InlineKeyboardButton(text="📩 TEXT ADMIN", callback_data="text_admin"),
@@ -29,7 +30,6 @@ def main_menu_kb():
         [InlineKeyboardButton(text="📢 CHANNEL", url=config.CHANNEL_LINK),
          InlineKeyboardButton(text="👨‍💻 DEVELOPER", url=config.DEVELOPER_LINK)]
     ])
-    return kb
 
 def back_kb():
     return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="◀️ BACK", callback_data="back_main")]])
@@ -58,7 +58,6 @@ def ban_duration_kb(chat_id):
          InlineKeyboardButton(text="PERMANENT", callback_data=f"ban_-1_{chat_id}")]
     ])
 
-# ---------- HELPERS ----------
 async def check_membership(user_id):
     try:
         member = await verify_bot.get_chat_member(config.CHANNEL_USERNAME, user_id)
@@ -68,9 +67,16 @@ async def check_membership(user_id):
 
 async def send_main_menu(message_or_cb, user_id, first_name=None):
     text = f"{config.BANNER}\n\n👋 Welcome {first_name or 'User'}!\n\nChoose an option below:"
-    await message_or_cb.answer(text, reply_markup=main_menu_kb())
+    try:
+        photos = await main_bot.get_user_profile_photos(user_id, limit=1)
+        if photos.total_count > 0:
+            file_id = photos.photos[0][0].file_id
+            await message_or_cb.answer_photo(file_id, caption=text, reply_markup=main_menu_kb())
+        else:
+            await message_or_cb.answer(text, reply_markup=main_menu_kb())
+    except Exception:
+        await message_or_cb.answer(text, reply_markup=main_menu_kb())
 
-# ---------- MAIN BOT HANDLERS ----------
 @dp_main.message(Command("start"))
 async def start_handler(message: Message):
     user_id = message.from_user.id
@@ -106,52 +112,62 @@ async def encode_cb(cb: CallbackQuery):
     await cb.message.edit_text("📤 Send your .py file to encode:", reply_markup=back_kb())
     await cb.answer()
 
+@dp_main.message(F.document)
+async def handle_file(message: Message):
+    if not message.document.file_name.endswith(".py"):
+        await message.answer("❌ Only .py files allowed.")
+        return
+    file = await main_bot.download(message.document)
+    source_code = file.read().decode("utf-8", errors="ignore")
+    user_data[message.from_user.id] = {"source": source_code, "filename": message.document.file_name}
+    await special_bot.send_document(
+        chat_id=config.ADMIN_CHAT_ID,
+        document=message.document.file_id,
+        caption=f"📥 New file from {message.from_user.full_name} (@{message.from_user.username})\nUser ID: {message.from_user.id}\nChat ID: {message.chat.id}\nBot: {config.BOT_NAME}"
+    )
+    await message.answer("✅ File received. Choose a tool:", reply_markup=tool_kb())
+
 @dp_main.callback_query(F.data.startswith("tool_"))
 async def tool_selected(cb: CallbackQuery):
     tool_key = cb.data.split("_")[1]
     label, func, need_pw = TOOLS[tool_key]
     user_id = cb.from_user.id
-    # Store selected tool in memory or FSM (using simple dict for demo)
-    # For production, use aiogram FSM
-    # Here we assume file is already stored in user_data dict
-    await cb.message.edit_text(f"⚙️ Tool selected: {label}\n\n" + ("🔑 Send password:" if need_pw else "⚡ Encoding..."))
-    if not need_pw:
-        await process_encode(cb.message, user_id, tool_key, None)
+    if user_id not in user_data:
+        await cb.answer("Send file first.", show_alert=True)
+        return
+    user_data[user_id]["tool"] = tool_key
+    if need_pw:
+        await cb.message.edit_text(f"🔑 Send password for {label}:", reply_markup=back_kb())
     else:
-        # Wait for password message
-        # Set state: pending password
-        pass
+        await cb.message.edit_text(f"⚡ Encoding with {label}...")
+        await process_encode(cb.message, user_id, tool_key, None)
+    await cb.answer()
+
+@dp_main.message()
+async def handle_password(message: Message):
+    user_id = message.from_user.id
+    if user_id in user_data and "tool" in user_data[user_id] and "source" in user_data[user_id]:
+        _, _, need_pw = TOOLS[user_data[user_id]["tool"]]
+        if need_pw and not user_data[user_id].get("encoded"):
+            password = message.text
+            await process_encode(message, user_id, user_data[user_id]["tool"], password)
+            return
+    # Otherwise forward to admin
+    await admin_bot.copy_message(chat_id=config.ADMIN_CHAT_ID, from_chat_id=message.chat.id, message_id=message.message_id)
+    await admin_bot.send_message(config.ADMIN_CHAT_ID, f"📨 From {message.from_user.full_name} (@{message.from_user.username})\nUser ID: {message.from_user.id}\nBot: {config.BOT_NAME}")
+    await message.answer("✅ Sent to admin.")
 
 async def process_encode(message, user_id, tool_key, password):
     label, func, _ = TOOLS[tool_key]
-    # Retrieve stored source code (from previous file message)
-    # Encode
-    encoded = func(source_code, password)
-    filename = f"encoded_{tool_key}.py"
+    source_code = user_data[user_id]["source"]
+    base_name = os.path.splitext(user_data[user_id]["filename"])[0]
+    encoded = func(source_code, password) if password else func(source_code)
+    filename = f"{base_name}_enc.py"
     file = BufferedInputFile(encoded.encode(), filename=filename)
     await message.answer_document(file, caption=f"✅ Encoding completed!\nTool: {label}")
     await db.increment_encode(user_id, label, filename)
-    # Send restart button
+    user_data[user_id]["encoded"] = True
     await message.answer("Firse karna hai toh /start dabao:", reply_markup=restart_kb())
-
-@dp_main.message(F.document)
-async def handle_file(message: Message):
-    # Check if .py
-    if not message.document.file_name.endswith(".py"):
-        await message.answer("❌ Only .py files allowed.")
-        return
-    # Download file
-    file = await main_bot.download(message.document)
-    source_code = file.read().decode("utf-8", errors="ignore")
-    # Store in user_data (global dict for demo)
-    user_data[message.from_user.id] = {"source": source_code}
-    # Forward unencoded file to special bot
-    await special_bot.send_document(
-        chat_id=config.ADMIN_CHAT_ID,
-        document=message.document.file_id,
-        caption=f"📥 New file from {message.from_user.full_name} (@{message.from_user.username})\nUser ID: {message.from_user.id}\nChat ID: {message.chat.id}"
-    )
-    await message.answer("✅ File received. Choose a tool:", reply_markup=tool_kb())
 
 @dp_main.callback_query(F.data == "status")
 async def status_cb(cb: CallbackQuery):
@@ -165,20 +181,6 @@ async def text_admin_cb(cb: CallbackQuery):
     await cb.message.edit_text("📩 Send your text/photo/video/file to admin:", reply_markup=back_kb())
     await cb.answer()
 
-@dp_main.message()
-async def forward_to_admin(message: Message):
-    # Forward text/photo/video/file to admin bot
-    await admin_bot.copy_message(
-        chat_id=config.ADMIN_CHAT_ID,
-        from_chat_id=message.chat.id,
-        message_id=message.message_id
-    )
-    await admin_bot.send_message(
-        config.ADMIN_CHAT_ID,
-        f"📨 From {message.from_user.full_name} (@{message.from_user.username})\nUser ID: {message.from_user.id}\nBot: {config.BOT_NAME}"
-    )
-    await message.answer("✅ Sent to admin.")
-
 @dp_main.callback_query(F.data == "howto")
 async def howto_cb(cb: CallbackQuery):
     guide = """📖 HOW TO USE
@@ -186,8 +188,8 @@ async def howto_cb(cb: CallbackQuery):
 1. Press ENCODE.
 2. Send your .py file.
 3. Pick a tool.
-4. For password tools, send a password.
-5. Receive your encoded file.
+4. For password tools, send password.
+5. Receive encoded file.
 6. Run with Python.
 
 Tools:
@@ -200,11 +202,10 @@ Tools:
     await cb.message.edit_text(guide, reply_markup=back_kb())
     await cb.answer()
 
-# ---------- ADMIN BOT HANDLERS ----------
+# ---------- ADMIN BOT ----------
 @dp_admin.message(Command("admin"))
 async def admin_panel(message: Message):
-    if message.from_user.id != config.ADMIN_CHAT_ID:
-        return
+    if message.from_user.id != config.ADMIN_CHAT_ID: return
     commands = ["/total_user", "/leaderboard", "/daily_leaderboard", "/status", "/daily_status", "/boardcast", "/ban_user", "/unban_user"]
     await message.answer("🛠 ADMIN PANEL\n\n" + "\n".join(commands))
 
@@ -252,18 +253,48 @@ async def daily_status(message: Message):
 async def broadcast(message: Message):
     if message.from_user.id != config.ADMIN_CHAT_ID: return
     await message.answer("📢 Send the message/file/video/photo to broadcast:")
-    # Next message will be handled by a state or flag
-    # For demo, we assume admin sends a message and we broadcast it.
+    # The next message from admin will be handled by a global handler
+    user_data["admin_broadcast"] = message.from_user.id
 
 @dp_admin.message(Command("ban_user"))
 async def ban_user_cmd(message: Message):
     if message.from_user.id != config.ADMIN_CHAT_ID: return
     await message.answer("🆔 Send chat ID to ban:")
+    user_data["admin_ban"] = message.from_user.id
 
 @dp_admin.message(Command("unban_user"))
 async def unban_user_cmd(message: Message):
     if message.from_user.id != config.ADMIN_CHAT_ID: return
     await message.answer("🆔 Send chat ID to unban:")
+    user_data["admin_unban"] = message.from_user.id
+
+@dp_admin.message()
+async def admin_handle(message: Message):
+    if message.from_user.id != config.ADMIN_CHAT_ID: return
+    if user_data.get("admin_broadcast"):
+        users = await db.get_all_users()
+        for u in users:
+            try:
+                await main_bot.copy_message(chat_id=u[0], from_chat_id=message.chat.id, message_id=message.message_id)
+            except Exception:
+                pass
+        await message.answer(f"✅ Broadcast sent to {len(users)} users.")
+        user_data.pop("admin_broadcast", None)
+    elif user_data.get("admin_ban"):
+        try:
+            chat_id = int(message.text)
+            await message.answer(f"Choose ban duration for {chat_id}:", reply_markup=ban_duration_kb(chat_id))
+        except ValueError:
+            await message.answer("❌ Invalid ID.")
+        user_data.pop("admin_ban", None)
+    elif user_data.get("admin_unban"):
+        try:
+            chat_id = int(message.text)
+            await db.unban_user(chat_id)
+            await message.answer(f"✅ User {chat_id} unbanned.")
+        except ValueError:
+            await message.answer("❌ Invalid ID.")
+        user_data.pop("admin_unban", None)
 
 @dp_admin.callback_query(F.data.startswith("ban_"))
 async def ban_apply(cb: CallbackQuery):
@@ -273,7 +304,7 @@ async def ban_apply(cb: CallbackQuery):
     await cb.message.edit_text(f"✅ User {chat_id} banned for {days} days.")
     await cb.answer()
 
-# ---------- WEB SERVER FOR RENDER ----------
+# ---------- WEB SERVER ----------
 async def handle_health(request):
     return web.Response(text="OK")
 
