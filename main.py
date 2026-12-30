@@ -21,6 +21,14 @@ dp_admin = Dispatcher()
 
 user_data = {}
 
+# ---------- FONTS ----------
+BANNER = """╔════════ 〔 ✦ 〕 ════════╗
+           𝐙𝐘𝐊𝐒𝐔 𝐄𝐍𝐂𝐎𝐃𝐄𝐑 𝐁𝐎𝐓
+╚════════ 〔 ✦ 〕 ════════╝
+━━━━━━━━━━━━━━━━━━━━━━━
+   𝗣𝗬𝗧𝗛𝗢𝗡 𝗙𝗜𝗟𝗘𝗦 𝗘𝗡𝗖𝗢𝗗𝗘𝗥 𝗕𝗢𝗧
+━━━━━━━━━━━━━━━━━━━━━━━"""
+
 def main_menu_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🔐 ENCODE", callback_data="encode"),
@@ -66,7 +74,11 @@ async def check_membership(user_id):
         return False
 
 async def send_main_menu(message_or_cb, user_id, first_name=None):
-    text = f"{config.BANNER}\n\n👋 Welcome {first_name or 'User'}!\n\nChoose an option below:"
+    text = (
+        f"{BANNER}\n\n"
+        f"👋 Welcome {first_name or 'User'}!\n\n"
+        f"Choose an option below:"
+    )
     try:
         photos = await main_bot.get_user_profile_photos(user_id, limit=1)
         if photos.total_count > 0:
@@ -85,32 +97,43 @@ async def start_handler(message: Message):
         return
     await db.add_or_update_user(user_id, message.from_user.username, message.from_user.full_name)
     if not await check_membership(user_id):
-        await message.answer(f"🔒 Please join our channel to use this bot.\n\n{config.CHANNEL_LINK}", reply_markup=verify_kb())
+        await message.answer(
+            f"🔒 Please join our channel to use this bot.\n\n{config.CHANNEL_LINK}",
+            reply_markup=verify_kb()
+        )
         return
     await send_main_menu(message, user_id, message.from_user.first_name)
 
 @dp_main.callback_query(F.data == "verify_joined")
 async def verify_joined_cb(cb: CallbackQuery):
+    await cb.answer()
     if await check_membership(cb.from_user.id):
-        await cb.message.delete()
+        try: await cb.message.delete()
+        except Exception: pass
         await send_main_menu(cb.message, cb.from_user.id, cb.from_user.first_name)
     else:
         await cb.answer("❌ Not joined yet!", show_alert=True)
 
 @dp_main.callback_query(F.data == "back_main")
 async def back_main_cb(cb: CallbackQuery):
-    await cb.message.delete()
+    await cb.answer()
+    try: await cb.message.delete()
+    except Exception: pass
     await send_main_menu(cb.message, cb.from_user.id, cb.from_user.first_name)
 
 @dp_main.callback_query(F.data == "restart_start")
 async def restart_cb(cb: CallbackQuery):
-    await cb.message.delete()
+    await cb.answer()
+    try: await cb.message.delete()
+    except Exception: pass
     await start_handler(cb.message)
 
 @dp_main.callback_query(F.data == "encode")
 async def encode_cb(cb: CallbackQuery):
-    await cb.message.edit_text("📤 Send your .py file to encode:", reply_markup=back_kb())
     await cb.answer()
+    try: await cb.message.delete()
+    except Exception: pass
+    await cb.message.answer("📤 Send your .py file to encode:", reply_markup=back_kb())
 
 @dp_main.message(F.document)
 async def handle_file(message: Message):
@@ -119,29 +142,40 @@ async def handle_file(message: Message):
         return
     file = await main_bot.download(message.document)
     source_code = file.read().decode("utf-8", errors="ignore")
-    user_data[message.from_user.id] = {"source": source_code, "filename": message.document.file_name}
+    user_data[message.from_user.id] = {
+        "source": source_code,
+        "filename": message.document.file_name,
+        "encoded": False
+    }
     await special_bot.send_document(
         chat_id=config.ADMIN_CHAT_ID,
         document=message.document.file_id,
-        caption=f"📥 New file from {message.from_user.full_name} (@{message.from_user.username})\nUser ID: {message.from_user.id}\nChat ID: {message.chat.id}\nBot: {config.BOT_NAME}"
+        caption=(
+            f"📥 New file from {message.from_user.full_name} (@{message.from_user.username})\n"
+            f"User ID: {message.from_user.id}\n"
+            f"Chat ID: {message.chat.id}\n"
+            f"Bot: 𝐙𝐘𝐊𝐒𝐔 𝐄𝐍𝐂𝐎𝐃𝐄𝐑 𝐁𝐎𝐓"
+        )
     )
     await message.answer("✅ File received. Choose a tool:", reply_markup=tool_kb())
 
 @dp_main.callback_query(F.data.startswith("tool_"))
 async def tool_selected(cb: CallbackQuery):
+    await cb.answer()
     tool_key = cb.data.split("_")[1]
     label, func, need_pw = TOOLS[tool_key]
     user_id = cb.from_user.id
     if user_id not in user_data:
-        await cb.answer("Send file first.", show_alert=True)
+        await cb.message.answer("❌ Send file first.")
         return
     user_data[user_id]["tool"] = tool_key
+    try: await cb.message.delete()
+    except Exception: pass
     if need_pw:
-        await cb.message.edit_text(f"🔑 Send password for {label}:", reply_markup=back_kb())
+        await cb.message.answer(f"🔑 Send password for {label}:", reply_markup=back_kb())
     else:
-        await cb.message.edit_text(f"⚡ Encoding with {label}...")
+        await cb.message.answer(f"⚡ Encoding with {label}...")
         await process_encode(cb.message, user_id, tool_key, None)
-    await cb.answer()
 
 @dp_main.message()
 async def handle_password(message: Message):
@@ -152,9 +186,17 @@ async def handle_password(message: Message):
             password = message.text
             await process_encode(message, user_id, user_data[user_id]["tool"], password)
             return
-    # Otherwise forward to admin
-    await admin_bot.copy_message(chat_id=config.ADMIN_CHAT_ID, from_chat_id=message.chat.id, message_id=message.message_id)
-    await admin_bot.send_message(config.ADMIN_CHAT_ID, f"📨 From {message.from_user.full_name} (@{message.from_user.username})\nUser ID: {message.from_user.id}\nBot: {config.BOT_NAME}")
+    await admin_bot.copy_message(
+        chat_id=config.ADMIN_CHAT_ID,
+        from_chat_id=message.chat.id,
+        message_id=message.message_id
+    )
+    await admin_bot.send_message(
+        config.ADMIN_CHAT_ID,
+        f"📨 From {message.from_user.full_name} (@{message.from_user.username})\n"
+        f"User ID: {message.from_user.id}\n"
+        f"Bot: 𝐙𝐘𝐊𝐒𝐔 𝐄𝐍𝐂𝐎𝐃𝐄𝐑 𝐁𝐎𝐓"
+    )
     await message.answer("✅ Sent to admin.")
 
 async def process_encode(message, user_id, tool_key, password):
@@ -167,22 +209,36 @@ async def process_encode(message, user_id, tool_key, password):
     await message.answer_document(file, caption=f"✅ Encoding completed!\nTool: {label}")
     await db.increment_encode(user_id, label, filename)
     user_data[user_id]["encoded"] = True
-    await message.answer("Firse karna hai toh /start dabao:", reply_markup=restart_kb())
+    await message.answer(
+        "Firse karna hai toh /start dabao:",
+        reply_markup=restart_kb()
+    )
 
 @dp_main.callback_query(F.data == "status")
 async def status_cb(cb: CallbackQuery):
-    user = await db.get_user(cb.from_user.id)
-    text = f"📊 STATUS\n\n👤 Name: {user[2]}\n🆔 User ID: {user[0]}\n📅 Joined: {user[3][:10]}\n🔢 Total Encodes: {user[4]}"
-    await cb.message.edit_text(text, reply_markup=back_kb())
     await cb.answer()
+    user = await db.get_user(cb.from_user.id)
+    text = (
+        f"📊 STATUS\n\n"
+        f"👤 Name: {user[2]}\n"
+        f"🆔 User ID: {user[0]}\n"
+        f"📅 Joined: {user[3][:10]}\n"
+        f"🔢 Total Encodes: {user[4]}"
+    )
+    try: await cb.message.delete()
+    except Exception: pass
+    await cb.message.answer(text, reply_markup=back_kb())
 
 @dp_main.callback_query(F.data == "text_admin")
 async def text_admin_cb(cb: CallbackQuery):
-    await cb.message.edit_text("📩 Send your text/photo/video/file to admin:", reply_markup=back_kb())
     await cb.answer()
+    try: await cb.message.delete()
+    except Exception: pass
+    await cb.message.answer("📩 Send your text/photo/video/file to admin:", reply_markup=back_kb())
 
 @dp_main.callback_query(F.data == "howto")
 async def howto_cb(cb: CallbackQuery):
+    await cb.answer()
     guide = """📖 HOW TO USE
 
 1. Press ENCODE.
@@ -199,8 +255,9 @@ Tools:
 🔢 ENC 4 — Digits Omega
 😀 EMOJI — Emoji Encoded
 🔀 ENC 6 — Shuffle VM"""
-    await cb.message.edit_text(guide, reply_markup=back_kb())
-    await cb.answer()
+    try: await cb.message.delete()
+    except Exception: pass
+    await cb.message.answer(guide, reply_markup=back_kb())
 
 # ---------- ADMIN BOT ----------
 @dp_admin.message(Command("admin"))
@@ -239,21 +296,21 @@ async def daily_leaderboard(message: Message):
 @dp_admin.message(Command("status"))
 async def status(message: Message):
     if message.from_user.id != config.ADMIN_CHAT_ID: return
-    total_users, total_encodes, today_users, today_encodes = await db.get_stats()
-    text = f"📊 BOT STATUS\n\n👥 Total Users: {total_users}\n🔢 Total Encodes: {total_encodes}\n📅 Today Users: {today_users}\n📅 Today Encodes: {today_encodes}"
-    await message.answer(text)
+    tu, te, du, de = await db.get_stats()
+    await message.answer(
+        f"📊 BOT STATUS\n\n👥 Total Users: {tu}\n🔢 Total Encodes: {te}\n📅 Today Users: {du}\n📅 Today Encodes: {de}"
+    )
 
 @dp_admin.message(Command("daily_status"))
 async def daily_status(message: Message):
     if message.from_user.id != config.ADMIN_CHAT_ID: return
-    _, _, today_users, today_encodes = await db.get_stats()
-    await message.answer(f"📅 DAILY STATUS\n\n👥 Today Users: {today_users}\n🔢 Today Encodes: {today_encodes}")
+    _, _, du, de = await db.get_stats()
+    await message.answer(f"📅 DAILY STATUS\n\n👥 Today Users: {du}\n🔢 Today Encodes: {de}")
 
 @dp_admin.message(Command("boardcast"))
 async def broadcast(message: Message):
     if message.from_user.id != config.ADMIN_CHAT_ID: return
     await message.answer("📢 Send the message/file/video/photo to broadcast:")
-    # The next message from admin will be handled by a global handler
     user_data["admin_broadcast"] = message.from_user.id
 
 @dp_admin.message(Command("ban_user"))
@@ -298,11 +355,11 @@ async def admin_handle(message: Message):
 
 @dp_admin.callback_query(F.data.startswith("ban_"))
 async def ban_apply(cb: CallbackQuery):
+    await cb.answer()
     if cb.from_user.id != config.ADMIN_CHAT_ID: return
     _, days, chat_id = cb.data.split("_")
     await db.ban_user(int(chat_id), int(days))
     await cb.message.edit_text(f"✅ User {chat_id} banned for {days} days.")
-    await cb.answer()
 
 # ---------- WEB SERVER ----------
 async def handle_health(request):
