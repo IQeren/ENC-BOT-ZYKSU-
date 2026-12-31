@@ -84,8 +84,7 @@ class Compiler:
             elif isinstance(node.func, ast.Attribute):
                 self.compile_expr(node.func.value)
                 self.emit("LOAD_ATTR", self.add_const(node.func.attr))
-            for arg in node.args:
-                self.compile_expr(arg)
+            for arg in node.args: self.compile_expr(arg)
             self.emit("CALL", len(node.args))
         elif isinstance(node, ast.Attribute):
             self.compile_expr(node.value)
