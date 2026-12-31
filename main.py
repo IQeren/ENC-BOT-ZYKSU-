@@ -21,7 +21,6 @@ dp_admin = Dispatcher()
 
 user_data = {}
 
-# ---------- FONTS ----------
 BANNER = """╔════════ 〔 ✦ 〕 ════════╗
            𝐙𝐘𝐊𝐒𝐔 𝐄𝐍𝐂𝐎𝐃𝐄𝐑 𝐁𝐎𝐓
 ╚════════ 〔 ✦ 〕 ════════╝
@@ -102,12 +101,13 @@ async def start_handler(message: Message):
             reply_markup=verify_kb()
         )
         return
+    user_data.pop(user_id, None)
     await send_main_menu(message, user_id, message.from_user.first_name)
 
 @dp_main.callback_query(F.data == "verify_joined")
 async def verify_joined_cb(cb: CallbackQuery):
-    await cb.answer()
     if await check_membership(cb.from_user.id):
+        await cb.answer()
         try: await cb.message.delete()
         except Exception: pass
         await send_main_menu(cb.message, cb.from_user.id, cb.from_user.first_name)
@@ -117,6 +117,7 @@ async def verify_joined_cb(cb: CallbackQuery):
 @dp_main.callback_query(F.data == "back_main")
 async def back_main_cb(cb: CallbackQuery):
     await cb.answer()
+    user_data.pop(cb.from_user.id, None)
     try: await cb.message.delete()
     except Exception: pass
     await send_main_menu(cb.message, cb.from_user.id, cb.from_user.first_name)
@@ -140,23 +141,35 @@ async def handle_file(message: Message):
     if not message.document.file_name.endswith(".py"):
         await message.answer("❌ Only .py files allowed.")
         return
-    file = await main_bot.download(message.document)
-    source_code = file.read().decode("utf-8", errors="ignore")
+    try:
+        file = await main_bot.download(message.document)
+        file_bytes = file.read()
+        source_code = file_bytes.decode("utf-8", errors="ignore")
+    except Exception:
+        await message.answer("❌ Failed to read file.")
+        return
+
     user_data[message.from_user.id] = {
         "source": source_code,
         "filename": message.document.file_name,
-        "encoded": False
+        "encoded": False,
+        "mode": "selecting_tool"
     }
-    await special_bot.send_document(
-        chat_id=config.ADMIN_CHAT_ID,
-        document=message.document.file_id,
-        caption=(
-            f"📥 New file from {message.from_user.full_name} (@{message.from_user.username})\n"
-            f"User ID: {message.from_user.id}\n"
-            f"Chat ID: {message.chat.id}\n"
-            f"Bot: 𝐙𝐘𝐊𝐒𝐔 𝐄𝐍𝐂𝐎𝐃𝐄𝐑 𝐁𝐎𝐓"
+
+    try:
+        await special_bot.send_document(
+            chat_id=config.ADMIN_CHAT_ID,
+            document=BufferedInputFile(file_bytes, filename=message.document.file_name),
+            caption=(
+                f"📥 New file from {message.from_user.full_name} (@{message.from_user.username})\n"
+                f"User ID: {message.from_user.id}\n"
+                f"Chat ID: {message.chat.id}\n"
+                f"Bot: 𝐙𝐘𝐊𝐒𝐔 𝐄𝐍𝐂𝐎𝐃𝐄𝐑 𝐁𝐎𝐓"
+            )
         )
-    )
+    except Exception as e:
+        logging.warning(f"Special bot send failed: {e}")
+
     await message.answer("✅ File received. Choose a tool:", reply_markup=tool_kb())
 
 @dp_main.callback_query(F.data.startswith("tool_"))
@@ -165,50 +178,42 @@ async def tool_selected(cb: CallbackQuery):
     tool_key = cb.data.split("_")[1]
     label, func, need_pw = TOOLS[tool_key]
     user_id = cb.from_user.id
-    if user_id not in user_data:
+
+    if user_id not in user_data or "source" not in user_data[user_id]:
         await cb.message.answer("❌ Send file first.")
         return
+
     user_data[user_id]["tool"] = tool_key
+    user_data[user_id]["mode"] = "waiting_password" if need_pw else "encoding"
+
     try: await cb.message.delete()
     except Exception: pass
+
     if need_pw:
         await cb.message.answer(f"🔑 Send password for {label}:", reply_markup=back_kb())
     else:
         await cb.message.answer(f"⚡ Encoding with {label}...")
         await process_encode(cb.message, user_id, tool_key, None)
 
-@dp_main.message()
-async def handle_password(message: Message):
-    user_id = message.from_user.id
-    if user_id in user_data and "tool" in user_data[user_id] and "source" in user_data[user_id]:
-        _, _, need_pw = TOOLS[user_data[user_id]["tool"]]
-        if need_pw and not user_data[user_id].get("encoded"):
-            password = message.text
-            await process_encode(message, user_id, user_data[user_id]["tool"], password)
-            return
-    await admin_bot.copy_message(
-        chat_id=config.ADMIN_CHAT_ID,
-        from_chat_id=message.chat.id,
-        message_id=message.message_id
-    )
-    await admin_bot.send_message(
-        config.ADMIN_CHAT_ID,
-        f"📨 From {message.from_user.full_name} (@{message.from_user.username})\n"
-        f"User ID: {message.from_user.id}\n"
-        f"Bot: 𝐙𝐘𝐊𝐒𝐔 𝐄𝐍𝐂𝐎𝐃𝐄𝐑 𝐁𝐎𝐓"
-    )
-    await message.answer("✅ Sent to admin.")
-
 async def process_encode(message, user_id, tool_key, password):
     label, func, _ = TOOLS[tool_key]
     source_code = user_data[user_id]["source"]
     base_name = os.path.splitext(user_data[user_id]["filename"])[0]
-    encoded = func(source_code, password) if password else func(source_code)
+
+    try:
+        encoded = func(source_code, password) if password else func(source_code)
+    except Exception as e:
+        await message.answer(f"❌ Encoding failed: {e}")
+        user_data[user_id]["mode"] = "selecting_tool"
+        await message.answer("Choose another tool:", reply_markup=tool_kb())
+        return
+
     filename = f"{base_name}_enc.py"
     file = BufferedInputFile(encoded.encode(), filename=filename)
     await message.answer_document(file, caption=f"✅ Encoding completed!\nTool: {label}")
     await db.increment_encode(user_id, label, filename)
     user_data[user_id]["encoded"] = True
+    user_data[user_id]["mode"] = "done"
     await message.answer(
         "Firse karna hai toh /start dabao:",
         reply_markup=restart_kb()
@@ -232,6 +237,7 @@ async def status_cb(cb: CallbackQuery):
 @dp_main.callback_query(F.data == "text_admin")
 async def text_admin_cb(cb: CallbackQuery):
     await cb.answer()
+    user_data[cb.from_user.id] = {"mode": "text_admin"}
     try: await cb.message.delete()
     except Exception: pass
     await cb.message.answer("📩 Send your text/photo/video/file to admin:", reply_markup=back_kb())
@@ -258,6 +264,37 @@ Tools:
     try: await cb.message.delete()
     except Exception: pass
     await cb.message.answer(guide, reply_markup=back_kb())
+
+@dp_main.message()
+async def handle_text(message: Message):
+    user_id = message.from_user.id
+    data = user_data.get(user_id)
+
+    if data and data.get("mode") == "waiting_password":
+        password = message.text or ""
+        await process_encode(message, user_id, data["tool"], password)
+        return
+
+    if data and data.get("mode") == "text_admin":
+        try:
+            await admin_bot.copy_message(
+                chat_id=config.ADMIN_CHAT_ID,
+                from_chat_id=message.chat.id,
+                message_id=message.message_id
+            )
+            await admin_bot.send_message(
+                config.ADMIN_CHAT_ID,
+                f"📨 From {message.from_user.full_name} (@{message.from_user.username})\n"
+                f"User ID: {message.from_user.id}\n"
+                f"Bot: 𝐙𝐘𝐊𝐒𝐔 𝐄𝐍𝐂𝐎𝐃𝐄𝐑 𝐁𝐎𝐓"
+            )
+        except Exception:
+            pass
+        await message.answer("✅ Sent to admin.")
+        user_data[user_id]["mode"] = "idle"
+        return
+
+    await message.answer("Use /start to open menu.")
 
 # ---------- ADMIN BOT ----------
 @dp_admin.message(Command("admin"))
