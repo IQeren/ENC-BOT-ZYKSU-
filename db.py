@@ -45,8 +45,8 @@ async def is_banned(user_id):
                 return datetime.fromisoformat(row[0]) > datetime.utcnow()
     return False
 
-async def ban_user(user_id, duration_days):
-    until = None if duration_days == -1 else (datetime.utcnow() + timedelta(days=duration_days)).isoformat()
+async def ban_user(user_id, days):
+    until = None if days == -1 else (datetime.utcnow() + timedelta(days=days)).isoformat()
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("UPDATE users SET banned_until=? WHERE user_id=?", (until, user_id))
         await db.commit()
@@ -82,10 +82,10 @@ async def get_daily_leaderboard(limit=10):
     today = datetime.utcnow().date().isoformat()
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute("""
-            SELECT u.user_id, u.username, u.full_name, COUNT(e.id) as cnt
+            SELECT u.user_id, u.username, u.full_name, COUNT(e.id)
             FROM encodes e JOIN users u ON e.user_id=u.user_id
             WHERE DATE(e.timestamp)=?
-            GROUP BY e.user_id ORDER BY cnt DESC LIMIT ?
+            GROUP BY e.user_id ORDER BY COUNT(e.id) DESC LIMIT ?
         """, (today, limit)) as cur:
             return await cur.fetchall()
 
@@ -93,11 +93,11 @@ async def get_stats():
     today = datetime.utcnow().date().isoformat()
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute("SELECT COUNT(*) FROM users") as cur:
-            total_users = (await cur.fetchone())[0]
+            tu = (await cur.fetchone())[0]
         async with db.execute("SELECT COUNT(*) FROM encodes") as cur:
-            total_encodes = (await cur.fetchone())[0]
+            te = (await cur.fetchone())[0]
         async with db.execute("SELECT COUNT(*) FROM encodes WHERE DATE(timestamp)=?", (today,)) as cur:
-            today_encodes = (await cur.fetchone())[0]
+            de = (await cur.fetchone())[0]
         async with db.execute("SELECT COUNT(DISTINCT user_id) FROM encodes WHERE DATE(timestamp)=?", (today,)) as cur:
-            today_users = (await cur.fetchone())[0]
-    return total_users, total_encodes, today_users, today_encodes
+            du = (await cur.fetchone())[0]
+    return tu, te, du, de
